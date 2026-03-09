@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 from typing import Iterable
+import wave
 
 import folder_paths
 import requests
@@ -109,48 +110,47 @@ def _to_comfy_audio(waveform: torch.Tensor, sample_rate: int) -> dict:
     return {"waveform": waveform, "sample_rate": int(sample_rate)}
 
 
-def _decode_pcm_audio(audio_bytes: bytes, sample_rate: int) -> dict:
-    if len(audio_bytes) < 2:
-        raise RuntimeError("PCM audio content is empty")
+def _decode_audio_to_pcm_bytes(audio_bytes: bytes, output_format: str) -> tuple[bytes, int]:
+    fmt = (output_format.split("_", 1)[0] if output_format else "").lower()
+    sample_rate = _output_format_sample_rate(output_format) or 44100
 
-    # 16-bit signed little-endian mono PCM from ElevenLabs.
-    payload = audio_bytes if len(audio_bytes) % 2 == 0 else audio_bytes[:-1]
+    if fmt == "pcm":
+        if len(audio_bytes) < 2:
+            raise RuntimeError("PCM audio content is empty")
+        payload = audio_bytes if len(audio_bytes) % 2 == 0 else audio_bytes[:-1]
+        return payload, sample_rate
+
+    if fmt == "ulaw":
+        if len(audio_bytes) < 1:
+            raise RuntimeError("uLaw audio content is empty")
+        try:
+            import audioop
+        except ImportError as exc:
+            raise RuntimeError(f"Failed to import audioop for uLaw decoding: {exc}") from exc
+        return audioop.ulaw2lin(audio_bytes, 2), sample_rate
+
+    raise RuntimeError(
+        "Unsupported output_format for reliable AUDIO decoding. "
+        "Use pcm_44100, pcm_22050, or ulaw_8000."
+    )
+
+
+def _pcm_bytes_to_comfy_audio(pcm_bytes: bytes, sample_rate: int) -> dict:
+    if len(pcm_bytes) < 2:
+        raise RuntimeError("PCM payload is empty")
+    payload = pcm_bytes if len(pcm_bytes) % 2 == 0 else pcm_bytes[:-1]
     pcm = torch.frombuffer(bytearray(payload), dtype=torch.int16).to(torch.float32)
     pcm = pcm / 32768.0
     return _to_comfy_audio(pcm, sample_rate)
 
 
-def _decode_ulaw_audio(audio_bytes: bytes, sample_rate: int) -> dict:
-    if len(audio_bytes) < 1:
-        raise RuntimeError("uLaw audio content is empty")
-    try:
-        import audioop
-    except ImportError as exc:
-        raise RuntimeError(f"Failed to import audioop for uLaw decoding: {exc}") from exc
-
-    pcm_bytes = audioop.ulaw2lin(audio_bytes, 2)
-    return _decode_pcm_audio(pcm_bytes, sample_rate)
-
-
-def _decode_audio_to_comfy(audio_bytes: bytes, output_format: str, file_path: str) -> dict:
-    fmt = (output_format.split("_", 1)[0] if output_format else "").lower()
-    sample_rate = _output_format_sample_rate(output_format) or 44100
-
-    if fmt == "pcm":
-        return _decode_pcm_audio(audio_bytes, sample_rate)
-
-    if fmt == "ulaw":
-        return _decode_ulaw_audio(audio_bytes, sample_rate)
-
-    try:
-        import torchaudio
-    except ImportError as exc:
-        raise RuntimeError(
-            f"Failed to import torchaudio to decode {fmt or 'audio'} output: {exc}"
-        ) from exc
-
-    waveform, decoded_sample_rate = torchaudio.load(file_path)
-    return _to_comfy_audio(waveform, decoded_sample_rate)
+def _write_pcm_wav(file_path: str, pcm_bytes: bytes, sample_rate: int) -> None:
+    # Save to standard 16-bit mono WAV so path-based audio nodes can consume it.
+    with wave.open(file_path, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(int(sample_rate))
+        wav_file.writeframes(pcm_bytes)
 
 
 class DrViJElevenLabsTextToSpeech:
@@ -191,14 +191,11 @@ class DrViJElevenLabsTextToSpeech:
                 ),
                 "output_format": (
                     [
-                        "mp3_44100_128",
-                        "mp3_44100_64",
-                        "mp3_22050_32",
                         "pcm_44100",
                         "pcm_22050",
                         "ulaw_8000",
                     ],
-                    {"default": "mp3_44100_128"},
+                    {"default": "pcm_44100"},
                 ),
                 "filename_prefix": (
                     "STRING",
@@ -223,7 +220,7 @@ class DrViJElevenLabsTextToSpeech:
         prompt,
         model_id,
         voice_id="JBFqnCBsd6RMkjVDRZzb",
-        output_format="mp3_44100_128",
+        output_format="pcm_44100",
         filename_prefix="audio/DrViJ_ElevenLabs",
     ):
         api_key = (api_key or "").strip()
@@ -261,15 +258,14 @@ class DrViJElevenLabsTextToSpeech:
         )
         os.makedirs(full_output_folder, exist_ok=True)
 
-        extension = output_format.split("_", 1)[0] if "_" in output_format else "mp3"
-        file_name = f"{filename}_{counter:05}.{extension}"
+        pcm_bytes, sample_rate = _decode_audio_to_pcm_bytes(audio_bytes, output_format)
+        file_name = f"{filename}_{counter:05}.wav"
         full_path = os.path.join(full_output_folder, file_name)
 
-        with open(full_path, "wb") as f:
-            f.write(audio_bytes)
+        _write_pcm_wav(full_path, pcm_bytes, sample_rate)
 
-        comfy_audio = _decode_audio_to_comfy(audio_bytes, output_format, full_path)
-        status = f"Saved {len(audio_bytes)} bytes to {full_path}"
+        comfy_audio = _pcm_bytes_to_comfy_audio(pcm_bytes, sample_rate)
+        status = f"Saved WAV audio ({sample_rate} Hz) to {full_path}"
         return (full_path, status, comfy_audio)
 
 
